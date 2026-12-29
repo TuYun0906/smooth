@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
     Island(Island),
-    Home,
+    Home(HomeAt),
     /// The music card of Home on its own.
     Player,
     /// The whole month, which the clock can open.
@@ -59,6 +59,20 @@ pub enum What {
     Note,
     Settings(Page),
     Welcome(u8),
+}
+
+/// Home grows out of the button that opened it, even when the two are far apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeAt {
+    Pill,
+    Clock,
+}
+
+impl What {
+    /// The clock and the pill open the same page. Switching shortcuts still distinguishes Quick settings pages.
+    pub fn same_page(&self, other: &Self) -> bool {
+        self == other || matches!((self, other), (Self::Home(_), Self::Home(_)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

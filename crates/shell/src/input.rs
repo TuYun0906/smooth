@@ -1879,16 +1879,18 @@ impl App {
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => {
-                if self.screen(self.here()).is_some_and(|s| crate::views::crowded_out(&self.st, s.ctx)) {
+                let here = self.here();
+                if self.screen(here).is_some_and(|s| crate::views::crowded_out(&self.st, s.ctx)) {
                     self.st.month = false;
                 }
-                if self.panel() == Some(&What::Home) && self.st.tab != Tab::Notes {
+                let home = notifications_home(self.shown.panel.as_ref(), here);
+                if self.is_open(&home, here) && self.st.tab != Tab::Notes {
                     self.set_field(None);
                     self.st.tab = Tab::Notes;
-                    self.open(What::Home, Some(self.here()), None);
+                    self.open(home, Some(here), None);
                 } else {
                     self.st.tab = Tab::Notes;
-                    toggle(self, What::Home, false);
+                    toggle(self, home, false);
                 }
             }
             Key::Tray => {
@@ -2283,7 +2285,7 @@ impl App {
                 if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
                     (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
                     if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
+                        self.open_soft(What::Home(HomeAt::Pill), m, r);
                     }
                 }
                 self.cancel(Tick::Unhover);
@@ -2445,6 +2447,14 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
 
+/// Keep Home in place when changing tabs. On another screen the clock might be hidden.
+fn notifications_home(open: Option<&Panel>, here: isize) -> What {
+    match open {
+        Some(Panel { what: What::Home(at), monitor, .. }) if *monitor == here => What::Home(*at),
+        _ => What::Home(HomeAt::Pill),
+    }
+}
+
 /// What a key for a panel does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
@@ -2456,7 +2466,7 @@ enum Answer {
 /// `open`: the panel that is open and its screen. `any`: the key closes every panel, not only its own.
 fn answer(open: Option<(&What, isize)>, key: &What, here: isize, any: bool) -> Answer {
     match open {
-        Some((w, _)) if !any && w != key => Answer::Open,
+        Some((w, _)) if !any && !w.same_page(key) => Answer::Open,
         Some((_, screen)) if screen == here => Answer::Close,
         Some(_) => Answer::Move,
         None => Answer::Open,
@@ -2548,7 +2558,7 @@ mod tests {
 
     #[test]
     fn a_key_opens_its_panel_where_the_pointer_is() {
-        let (start, home, clips) = (What::Start, What::Home, What::Clips);
+        let (start, home, clips) = (What::Start, What::Home(HomeAt::Pill), What::Clips);
         assert_eq!(answer(None, &start, 1, true), Answer::Open);
         assert_eq!(answer(Some((&start, 1)), &start, 1, true), Answer::Close);
         assert_eq!(answer(Some((&start, 1)), &start, 2, true), Answer::Move);
@@ -2557,6 +2567,18 @@ mod tests {
         assert_eq!(answer(Some((&home, 1)), &start, 2, true), Answer::Move);
         assert_eq!(answer(Some((&start, 1)), &clips, 1, false), Answer::Open);
         assert_eq!(answer(Some((&clips, 1)), &clips, 2, false), Answer::Move);
+    }
+
+    #[test]
+    fn the_notifications_key_moves_home_to_the_pill_on_another_screen() {
+        let clock = Panel { what: What::Home(HomeAt::Clock), monitor: 1, from: Rect::default() };
+        assert_eq!(notifications_home(Some(&clock), 1), clock.what);
+        let key = notifications_home(Some(&clock), 2);
+        assert_eq!(key, What::Home(HomeAt::Pill));
+        assert_eq!(answer(Some((&clock.what, 1)), &key, 2, false), Answer::Move);
+        assert_eq!(answer(Some((&clock.what, 1)), &key, 1, false), Answer::Close);
+        assert_eq!(answer(Some((&What::Calendar, 1)), &key, 1, false), Answer::Open);
+        assert_eq!(answer(Some((&What::Quick(Quick::Sound), 1)), &What::Quick(Quick::Main), 1, false), Answer::Open);
     }
 
     #[test]

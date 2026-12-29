@@ -71,7 +71,7 @@ pub fn floats(st: &State, w: &What) -> bool {
 /// The island that normally expands, even when the panel is set to float.
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
-        What::Home | What::Player | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        What::Home(HomeAt::Pill) | What::Player | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
         _ => layout::widget_owner(w),
     }
@@ -1599,15 +1599,63 @@ mod tests {
         assert_eq!(plan_thumbs(&[], false, Some(t0 + delay), &a, t0, delay), ThumbPlan::Clear);
     }
     #[test]
+    fn home_opens_on_the_island_that_was_clicked() {
+        use crate::ui::tests::{screen, state, Easel};
+        use smooth_core::config::Zone;
+        let (easel, sh) = (Easel::new(), Gfx::fonts().unwrap());
+        let (mut st, mut ctx) = (state(), screen(1080.0));
+        st.cfg.bar.order = vec![Island::Pill, Island::Apps, Island::Network, Island::Tray, Island::Status, Island::ShowDesktop];
+        for (edge, pill, clock) in [(Edge::Bottom, Zone::Middle, Zone::Middle), (Edge::Bottom, Zone::Left, Zone::Right), (Edge::Top, Zone::Right, Zone::Left)] {
+            st.cfg.bar.edge = edge;
+            st.cfg.bar.put(Island::Pill, Some(pill));
+            st.cfg.bar.put(Island::Status, Some(clock));
+            let rest = arrange(&st, &sh, &mut ctx, None, None);
+            for i in [Island::Status, Island::Pill] {
+                let r = rest.iter().find(|p| p.0 == i).unwrap().1;
+                let out = easel.draw(&st, ctx, (r.w, r.h), |ui| views::bar::draw(ui, i));
+                let (what, button) = out
+                    .spots
+                    .iter()
+                    .find_map(|s| match &s.act {
+                        Act::Toggle(w @ What::Home(_)) => Some((w, s.r)),
+                        _ => None,
+                    })
+                    .unwrap();
+                let owner = grows_from(&st, what).unwrap();
+                assert_eq!(owner, i);
+                let size = views::size(&st, &sh, ctx, what);
+                let open = arrange(&st, &sh, &mut ctx, None, Some((owner, size)));
+                let panel = open.iter().find(|p| p.0 == owner).unwrap().1;
+                assert!(panel.contains(r.x + button.cx(), r.y + button.cy()), "{i:?} at {r:?} opened Home at {panel:?}");
+            }
+        }
+    }
+    #[test]
+    fn floating_home_follows_the_clock_when_the_bar_moves() {
+        use crate::ui::tests::{screen, state};
+        use smooth_core::config::Zone;
+        let sh = Gfx::fonts().unwrap();
+        let (mut st, mut ctx) = (state(), screen(1080.0));
+        st.cfg.bar.floating_panels = true;
+        st.cfg.bar.put(Island::Status, Some(Zone::Left));
+        let old = arrange(&st, &sh, &mut ctx, None, None).into_iter().find(|p| p.0 == Island::Status).unwrap().1;
+        let what = What::Home(HomeAt::Clock);
+        st.cfg.bar.put(Island::Status, Some(Zone::Right));
+        let now = arrange(&st, &sh, &mut ctx, None, None);
+        let from = layout::anchored(&what, old, &now);
+        let panel = place_of(&st, &sh, ctx, &Panel { what, monitor: ctx.monitor, from }, None);
+        assert!(panel.x > ctx.w / 2.0 && panel.right() <= ctx.w, "{panel:?}");
+    }
+    #[test]
     fn floating_panels_leave_their_islands_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;
-            for what in [What::Start, What::Home, What::Player, What::Clips, What::Code, What::Shot, What::Update] {
+            for what in [What::Start, What::Home(HomeAt::Pill), What::Player, What::Clips, What::Code, What::Shot, What::Update] {
                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Pill));
             }
-            for what in [What::Quick(Quick::Main), What::Weather] {
+            for what in [What::Quick(Quick::Main), What::Weather, What::Calendar, What::Home(HomeAt::Clock)] {
                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Status));
             }
             for i in [Island::Memory, Island::Cpu, Island::Gpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper] {
@@ -1619,7 +1667,7 @@ mod tests {
         // An upright bar is too narrow to grow into a panel.
         for edge in [Edge::Left, Edge::Right] {
             st.cfg.bar.edge = edge;
-            assert_eq!([What::Home, What::Quick(Quick::Main), What::Widget(Island::Cpu)].map(|w| grows_from(&st, &w)), [None; 3]);
+            assert_eq!([What::Home(HomeAt::Pill), What::Quick(Quick::Main), What::Widget(Island::Cpu)].map(|w| grows_from(&st, &w)), [None; 3]);
         }
     }
     #[test]
@@ -1634,7 +1682,13 @@ mod tests {
             let place = |all: &[(Island, Rect)], i: Island| all.iter().find(|p| p.0 == i).map(|p| p.1).unwrap();
             let free = arrange(&st, &sh, &mut ctx, None, None);
             assert!(st.pill_lies(0) && place(&free, Island::Pill).w > views::bar::PILL_H, "it has room");
-            for (what, i) in [(What::Home, Island::Pill), (What::Start, Island::Pill), (What::Quick(Quick::Main), Island::Status), (What::Weather, Island::Status)] {
+            for (what, i) in [
+                (What::Home(HomeAt::Pill), Island::Pill),
+                (What::Home(HomeAt::Clock), Island::Status),
+                (What::Start, Island::Pill),
+                (What::Quick(Quick::Main), Island::Status),
+                (What::Weather, Island::Status),
+            ] {
                 let open = Panel { what, monitor: 0, from: place(&free, i) };
                 let now = arrange(&st, &sh, &mut ctx, Some(&open), None);
                 let (a, b) = (place_of(&st, &sh, ctx, &Panel { from: layout::anchored(&open.what, open.from, &now), ..open.clone() }, None), place(&now, Island::Pill));
@@ -1655,7 +1709,7 @@ mod tests {
             for at in [StartAt::Pill, StartAt::Middle, StartAt::Button] {
                 st.cfg.search.start_at = at;
                 assert_eq!(floats(&st, &What::Start), floating || at != StartAt::Pill);
-                assert_eq!(floats(&st, &What::Home), floating, "the others do not care");
+                assert_eq!(floats(&st, &What::Home(HomeAt::Pill)), floating, "the others do not care");
             }
         }
     }

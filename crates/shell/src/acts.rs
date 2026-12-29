@@ -429,7 +429,7 @@ impl App {
                 let home = self.st.toast.as_ref().is_some_and(|t| t.note.id == id && t.to == To::Timer(true));
                 self.dismiss(id);
                 match note {
-                    _ if home => self.open(What::Home, Some(at.monitor), None),
+                    _ if home => self.open(What::Home(HomeAt::Pill), Some(at.monitor), None),
                     Some(notify::Note { click: Some(Click::Open(l)), .. }) => self.act(Act::Url(l), at),
                     Some(notify::Note { click: Some(c @ Click::Tell(_)), aumid, app, .. }) if !aumid.is_empty() => self.hand_over(aumid, &app, c),
                     Some(n) if n.tray.as_ref().is_some_and(tray::balloon_clicked) => {

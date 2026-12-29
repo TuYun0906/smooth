@@ -810,7 +810,7 @@ impl App {
         let mixing = match self.panel() {
             Some(What::Quick(Quick::Sound)) => true,
             Some(What::Quick(Quick::Main)) => self.st.mixer,
-            Some(What::Home) => self.st.cfg.home.media && self.st.track.is_some(),
+            Some(What::Home(_)) => self.st.cfg.home.media && self.st.track.is_some(),
             Some(What::Player) => true,
             _ => false,
         };
@@ -2177,7 +2177,7 @@ impl App {
     }
     /// Whether a panel with the music card is open.
     pub fn music_card(&self) -> bool {
-        matches!(self.panel(), Some(What::Home | What::Player))
+        matches!(self.panel(), Some(What::Home(_) | What::Player))
     }
     fn sings(&self) -> bool {
         let read = self.music_card() && self.st.tab == Tab::Lyrics;
@@ -2692,11 +2692,9 @@ impl App {
             None => self.here(),
         });
         let island = match &what {
-            What::Widget(i) => *i,
-            What::Weather | What::Calendar | What::Quick(_) => Island::Status,
             What::Start if floats(&self.st, &what) => Island::Apps,
-            What::Windows(_) => Island::Apps,
-            _ => Island::Pill,
+            What::Windows(_) | What::Widget(Island::Apps) => Island::Apps,
+            _ => crate::overlay::panel_owner(&what).unwrap_or(Island::Pill),
         };
         let from = from.or_else(|| {
             let s = self.screen(monitor)?;
@@ -2709,7 +2707,7 @@ impl App {
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
-        let fresh = self.panel() != Some(&what);
+        let fresh = self.panel().is_none_or(|w| !w.same_page(&what));
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.cover();
@@ -2776,7 +2774,7 @@ impl App {
     fn prepare(&mut self, w: &What) {
         self.watch(Some(w));
         self.st.mixer = false;
-        if self.st.reads.is_none() && matches!(w, What::Clips | What::Shot | What::Home) {
+        if self.st.reads.is_none() && matches!(w, What::Clips | What::Shot | What::Home(_)) {
             jobs::reads(&self.link);
         }
         if matches!(w, What::Quick(Quick::Main | Quick::Tray) | What::Widget(Island::Tray)) {
@@ -2797,7 +2795,7 @@ impl App {
                 }
             }
             What::Clips => self.open_clips(),
-            What::Home | What::Calendar => {
+            What::Home(_) | What::Calendar => {
                 // Without the music card there would be no button to leave them.
                 if !self.st.cfg.home.media && self.st.tab == Tab::Lyrics {
                     self.st.tab = Tab::Stash;
@@ -2979,7 +2977,8 @@ impl App {
     }
     /// Whether this is already open, in any of its variants.
     pub fn is_open(&self, w: &What, monitor: isize) -> bool {
-        self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && (p.what == *w || matches!((&p.what, w), (What::Quick(_), What::Quick(_)))))
+        let Some(p) = self.shown.panel.as_ref().filter(|p| p.monitor == monitor) else { return false };
+        p.what.same_page(w) || matches!((&p.what, w), (What::Quick(_), What::Quick(_)))
     }
 
     // Things that happen to the user.

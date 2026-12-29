@@ -202,14 +202,14 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             if name == "player" {
                 What::Player
             } else {
-                What::Home
+                What::Home(HomeAt::Pill)
             }
         }
         "calendar" => What::Calendar,
         "month" => {
             st.month = true;
             st.tab = Tab::Todo;
-            What::Home
+            What::Home(HomeAt::Pill)
         }
         "notes" | "notes-many" | "notes-open" => {
             st.tab = Tab::Notes;
@@ -226,7 +226,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             if name == "notes-open" {
                 st.unfolded = st.note_rows()[0].group.clone();
             }
-            What::Home
+            What::Home(HomeAt::Pill)
         }
         "start" => What::Start,
         "start-small" => {
@@ -328,7 +328,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "newer" => {
             st.update = new_version(true);
-            What::Home
+            What::Home(HomeAt::Pill)
         }
         "switcher" => {
             st.pointed = st.switch.get(st.selected).copied();
@@ -440,7 +440,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "lyrics" => {
             sing(st);
             st.tab = Tab::Lyrics;
-            What::Home
+            What::Home(HomeAt::Pill)
         }
         "power" => What::Quick(Quick::Power),
         "weather" | "weather-day" => {
