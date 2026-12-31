@@ -8,7 +8,7 @@ use smooth_core::tasks::Aside;
 use smooth_core::{rect, Rect};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -246,6 +246,110 @@ pub fn monitor_of(h: isize) -> isize {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
+/// A tray app may show TrackPopupMenu on its callback thread without taking the
+/// foreground, or delegate it to a different window in its process.
+pub fn tray_popup([popup, window, last_owner]: [isize; 3], process: u32) -> Option<HWND> {
+    // A press can activate another program before Smooth receives the input.
+    // The observed popup may be the only handle on the actual menu thread.
+    [popup, window, last_owner, foreground()].into_iter().filter(|w| *w != 0).find_map(|w| unsafe {
+        let mut owner = 0;
+        let thread = GetWindowThreadProcessId(hwnd(w), Some(&mut owner));
+        if thread == 0 || process == 0 || owner != process {
+            return None;
+        }
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(thread, &mut info).ok()?;
+        (info.flags.contains(GUI_POPUPMENUMODE) && !info.hwndMenuOwner.is_invalid() && pid(info.hwndMenuOwner) == process).then_some(info.hwndMenuOwner)
+    })
+}
+
+pub fn cancel_tray_popup(windows: [isize; 3], process: u32) {
+    if let Some(owner) = tray_popup(windows, process) {
+        let _ = unsafe { SendNotifyMessageW(owner, WM_CANCELMODE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Listen for popups only from the app whose icon was right-clicked.
+static TRAY_PROCESS: AtomicU32 = AtomicU32::new(0);
+pub fn watch_tray_popups(process: u32) {
+    TRAY_PROCESS.store(process, Relaxed);
+}
+
+pub fn tray_popup_visible(window: isize, process: u32) -> bool {
+    let h = hwnd(window);
+    window != 0 && process != 0 && pid(h) == process && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayPopup {
+    pub window: isize,
+    pub native: bool,
+}
+
+/// Native menus identify themselves. Custom popups often have a separate,
+/// non-activating window by the icon and a hidden window holding the keyboard.
+pub fn tray_popup_at(window: isize, process: u32, (x, y): (i32, i32)) -> Option<TrayPopup> {
+    let h = hwnd(window);
+    if !tray_popup_visible(window, process) {
+        return None;
+    }
+    if class(h) == "#32768" {
+        return Some(TrayPopup { window, native: true });
+    }
+    let mut r = RECT::default();
+    let nearby = unsafe {
+        let style = WINDOW_STYLE(GetWindowLongW(h, GWL_STYLE) as u32);
+        style.contains(WS_POPUP)
+            && (style & (WS_CHILD | WS_DISABLED)).0 == 0
+            && !style.contains(WS_CAPTION)
+            && GetWindowRect(h, &mut r).is_ok()
+            && r.right > r.left
+            && r.bottom > r.top
+            && x >= r.left - 96
+            && x <= r.right + 96
+            && y >= r.top - 96
+            && y <= r.bottom + 96
+    };
+    nearby.then_some(TrayPopup { window, native: false })
+}
+
+/// Correct only the zero-origin fallback. Keep the whole menu on the monitor
+/// containing the click, including monitors with negative desktop coordinates.
+fn tray_menu_position(menu: RECT, (x, y): (i32, i32), work: RECT) -> Option<(i32, i32)> {
+    let (w, h) = (menu.right - menu.left, menu.bottom - menu.top);
+    let corner = |a: i32, b: i32| menu.left.abs_diff(a) <= 32 && menu.top.abs_diff(b) <= 32;
+    if w <= 0 || h <= 0 || !(corner(0, 0) || corner(work.left, work.top)) {
+        return None;
+    }
+    if x >= menu.left - 48 && x <= menu.right + 48 && y >= menu.top - 48 && y <= menu.bottom + 48 {
+        return None;
+    }
+    let fit = |at: i32, length: i32, start: i32, end: i32| {
+        let beside = if at + length <= end { at } else { at - length };
+        beside.clamp(start, start.max(end - length))
+    };
+    Some((fit(x, w, work.left, work.right), fit(y, h, work.top, work.bottom)))
+}
+
+/// Only the first native menu of the NVIDIA Settings icon. No activation, Z-order
+/// change, resize, cursor movement or interference with subsequent submenus.
+pub fn place_nvidia_menu(window: isize, process: u32, at: (i32, i32)) {
+    let h = hwnd(window);
+    if !tray_popup_visible(window, process) || class(h) != "#32768" {
+        return;
+    }
+    unsafe {
+        let m = MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        if GetMonitorInfoW(m, &mut info).as_bool() && GetWindowRect(h, &mut r).is_ok() {
+            if let Some((x, y)) = tray_menu_position(r, at, info.rcWork) {
+                let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+            }
+        }
+    }
+}
+
 /// Does the program in front show a menu? `known` are the windows on the taskbar, which are none.
 pub fn menu_of(process: u32, known: impl Fn(isize) -> bool) -> bool {
     let h = foreground();
@@ -822,6 +926,8 @@ pub fn hide_bubble(h: isize) {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    /// A new popup from the current tray icon's process.
+    TrayPopup(isize),
     /// Something appeared, disappeared, moved between desktops, was dropped somewhere or minimised.
     List,
     /// Another process took the foreground.
@@ -920,6 +1026,10 @@ pub fn watch(post: Post<Change>) {
                 Change::Moved
             }
             EVENT_OBJECT_SHOW => {
+                let tray = TRAY_PROCESS.load(Relaxed);
+                if tray != 0 && pid(h) == tray && unsafe { GetAncestor(h, GA_ROOT) } == h {
+                    tell(Change::TrayPopup(id(h)));
+                }
                 match class(h).as_str() {
                     "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => {}
                     ISLAND if is_bubble(h) => return tell(Change::Bubble(id(h))),
@@ -1032,6 +1142,21 @@ pub fn says(exe: &str, what: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_tray_menu_at_origin_moves_next_to_the_click_and_stays_in_the_work_area() {
+        let origin = RECT { left: 0, top: 0, right: 250, bottom: 160 };
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let left = RECT { left: -1920, top: -200, right: 0, bottom: 880 };
+        assert_eq!(tray_menu_position(origin, (1840, 996), primary), Some((1590, 836)));
+        assert_eq!(tray_menu_position(origin, (-60, 840), left), Some((-310, 680)));
+        assert_eq!(tray_menu_position(origin, (-1840, -90), left), Some((-1840, -90)));
+        assert_eq!(tray_menu_position(origin, (1900, 1070), primary), Some((1650, 880)));
+        assert_eq!(tray_menu_position(origin, (120, 45), primary), None, "the click itself is in that corner");
+        let normal = RECT { left: 1600, top: 800, right: 1850, bottom: 960 };
+        assert_eq!(tray_menu_position(normal, (1840, 996), primary), None);
+        assert_eq!(tray_menu_position(RECT::default(), (1840, 996), primary), None);
+    }
 
     #[test]
     fn a_banner_is_wider_than_the_notification_centre() {

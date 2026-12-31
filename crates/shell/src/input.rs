@@ -510,6 +510,9 @@ impl App {
 
     /// Tell the owner of a tray icon that the pointer is on it, with every move, as the taskbar of Windows does.
     fn point_at_tray(&mut self, n: usize, hit: Option<(isize, Slot, Option<Place>)>, at: Option<(f32, f32)>) {
+        if self.tray_context_open() {
+            return self.tray_hover.end();
+        }
         let icon = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).and_then(|(s, r)| match s.act {
             Act::Tray(i) if !self.run.hands_off => Some((self.st.tray.get(i)?, r)),
             _ => None,
@@ -637,6 +640,7 @@ impl App {
 
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
+        self.tray_press(h);
         self.dropping = false;
         if matches!(self.grab, Grab::Window | Grab::Tray | Grab::Start { .. }) {
             // Any other button means "never mind".

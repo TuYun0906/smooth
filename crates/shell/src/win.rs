@@ -17,6 +17,7 @@ use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Pointer::GetPointerType;
 use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE};
+use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE};
 use windows::Win32::UI::Shell::{FrameworkInputPane, IFrameworkInputPane, IFrameworkInputPaneHandler, IFrameworkInputPaneHandler_Impl};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -52,6 +53,8 @@ pub enum Ev {
     Move(isize, i32, i32),
     Leave(isize),
     Press(isize, Button, i32, i32),
+    /// Window under a button press while a tray context menu is open, even without a focus change.
+    TrayPress(isize),
     Release(isize, Button, i32, i32),
     /// The mouse was taken away in the middle of a drag.
     Lost,
@@ -204,6 +207,31 @@ fn call_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("SmoothShellCall")) }
 }
 
+/// Observe button presses only for the lifetime of a tray context menu. The real click
+/// still goes to its destination, including windows that do not take the foreground.
+pub fn tray_presses(host: Option<isize>) {
+    let mouse = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: if host.is_some() { RIDEV_INPUTSINK } else { RIDEV_REMOVE }, hwndTarget: hwnd(host.unwrap_or(0)) };
+    let _ = unsafe { RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32) };
+}
+
+fn tray_press(input: HRAWINPUT) -> Option<isize> {
+    let mut raw = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    unsafe {
+        let n = GetRawInputData(input, RID_INPUT, Some(std::ptr::addr_of_mut!(raw).cast()), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+        if n != size_of::<RAWINPUT>() as u32 || raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return None;
+        }
+        let down = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN;
+        if raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32 & down == 0 {
+            return None;
+        }
+        let pos = GetMessagePos();
+        let hit = WindowFromPoint(POINT { x: pos as i16 as i32, y: (pos >> 16) as i16 as i32 });
+        (!hit.is_invalid()).then(|| id(GetAncestor(hit, GA_ROOT)))
+    }
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let me = id(h);
@@ -233,9 +261,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let (sx, sy) = screen(x, y);
                 push(Ev::Press(me, Button::Left, sx, sy));
             }
-            WM_RBUTTONDOWN => {
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
                 let (sx, sy) = screen(x, y);
                 push(Ev::Press(me, Button::Right, sx, sy));
+            }
+            WM_INPUT => {
+                if let Some(root) = tray_press(HRAWINPUT(l.0 as _)) {
+                    push(Ev::TrayPress(root));
+                }
+                return DefWindowProcW(h, m, w, l);
             }
             WM_MBUTTONDOWN => {
                 let (sx, sy) = screen(x, y);
@@ -752,6 +786,26 @@ pub fn call(c: Call) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tray_press_notifications_are_removed_when_the_menu_ends() {
+        use windows::Win32::UI::Input::GetRegisteredRawInputDevices;
+        let registered = || unsafe {
+            let mut devices = [RAWINPUTDEVICE::default(); 8];
+            let mut count = devices.len() as u32;
+            let n = GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size_of::<RAWINPUTDEVICE>() as u32);
+            assert_ne!(n, u32::MAX);
+            devices[..n as usize].iter().find(|d| d.usUsagePage == 1 && d.usUsage == 2).map(|d| (d.hwndTarget, d.dwFlags))
+        };
+        assert_eq!(registered(), None);
+        let h = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+        tray_presses(Some(id(h)));
+        let during = registered();
+        tray_presses(None);
+        destroy(id(h));
+        assert_eq!(during, Some((h, RIDEV_INPUTSINK)));
+        assert_eq!(registered(), None);
+    }
+
     #[test]
     fn a_window_goes_to_its_icon() {
         let icon = [-640, 50, -610, 80];

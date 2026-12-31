@@ -1,5 +1,5 @@
 //! Doing what was asked for.
-use crate::app::{App, Tick};
+use crate::app::{App, PendingAnswer, Tick};
 use crate::jobs;
 use crate::overlay::{floats, grows_from, Slot};
 use crate::state::*;
@@ -437,7 +437,7 @@ impl App {
                         let front = wins::foreground();
                         let there = n.tray.as_ref().is_some_and(|i| tray::owner_pid(i) == tray::window_pid(front));
                         if !n.aumid.is_empty() && !there {
-                            self.unanswered = Some((self.st.sender(&n), front));
+                            self.unanswered = Some(PendingAnswer::Note { id: self.st.sender(&n), front });
                             self.later(Tick::Answer, 1000);
                         }
                     }
@@ -784,12 +784,12 @@ impl App {
     fn app(&mut self, id: &str, monitor: isize) {
         let w = self.windows_of(id, monitor);
         if w.is_empty() {
-            let own = self.st.cfg.bar.by_tray.iter().any(|x| x == id);
-            let icon = self.st.blinking.get(id).cloned().or_else(|| own.then(|| self.icon_behind(id)).flatten());
-            return match icon {
-                Some(i) if self.windows_behind(id).is_empty() => self.call_back(id, &i),
-                _ => self.launch(id.to_string(), false),
-            };
+            if self.windows_behind(id).is_empty() {
+                if let Some(i) = self.tray_for(id) {
+                    return self.call_back(id, &i);
+                }
+            }
+            return self.launch(id.to_string(), false);
         }
         self.turn_to(id, &w);
     }
@@ -824,7 +824,7 @@ impl App {
         self.close(false);
         // A window that stays where it is has to be brought. A program that is only starting would open two.
         if !self.windows_behind(&id).is_empty() {
-            self.unanswered = Some((id.clone(), front));
+            self.unanswered = Some(PendingAnswer::Note { id: id.clone(), front });
             self.later(Tick::Answer, 1000);
         }
         let link = self.link.clone();
@@ -836,7 +836,7 @@ impl App {
     }
     /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
     pub fn show(&mut self, id: &str) {
-        match self.st.blinking.get(id).cloned() {
+        match self.tray_for(id) {
             Some(i) if self.windows_behind(id).is_empty() => self.call_back(id, &i),
             _ => self.bring_any(id),
         }
@@ -845,8 +845,8 @@ impl App {
     pub fn bring_any(&mut self, id: &str) {
         self.bring(id, smooth_core::tasks::to_show(&self.windows_behind(id), self.st.active));
     }
-    /// Bring back a program that runs without a window: a click on its icon in the notification area. If nothing comes of
-    /// it, it is started like any other.
+    /// Bring back a program that runs without a window: a click on its icon in the notification area. If the icon
+    /// needs a double-click, `Tick::Answer` tries that once before refusing to launch a duplicate while it stays alive.
     fn call_back(&mut self, id: &str, i: &tray::Icon) {
         let front = wins::foreground();
         self.expect();
@@ -854,8 +854,8 @@ impl App {
         self.starts(id);
         let (x, y) = self.pointer();
         tray::click(i, tray::Click::Left, x, y, windows::Win32::Foundation::RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
-        self.unanswered = Some((id.into(), front));
-        self.later(Tick::Answer, 1000);
+        self.unanswered = Some(PendingAnswer::Tray { id: id.into(), icon: i.clone(), front, retried: false });
+        self.later(Tick::Answer, 250);
     }
     /// The windows of whoever said something, on whatever screen they are.
     pub fn windows_behind(&self, id: &str) -> Vec<isize> {
@@ -941,7 +941,7 @@ impl App {
             let (x, y, place) = screen.on_desktop(point, at.from);
             // Some programs open their menu with the left button too.
             if c == tray::Click::Right || self.shown.panel.is_none() {
-                self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
+                self.begin_tray_menu(screen.input, &t, (c == tray::Click::Right).then_some((x, y)));
             }
             tray::click(&t, c, x, y, place);
         }

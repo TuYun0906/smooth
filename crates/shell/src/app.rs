@@ -146,9 +146,34 @@ pub enum Tick {
 
 struct TrayMenu {
     window: isize,
+    last_owner: isize,
     pid: u32,
     input: isize,
     focus: MenuFocus,
+    context: Option<(i32, i32)>,
+    popup: Option<wins::TrayPopup>,
+    nvidia: bool,
+}
+
+impl TrayMenu {
+    fn windows(&self) -> [isize; 3] {
+        [self.popup.map_or(0, |p| p.window), self.window, self.last_owner]
+    }
+
+    fn visible_popup(&self) -> Option<wins::TrayPopup> {
+        self.popup.filter(|p| wins::tray_popup_visible(p.window, self.pid))
+    }
+
+    /// A helper window can appear before the native menu. Once the root menu is
+    /// known, keep it as the anchor even while its submenus open and close.
+    fn observe(&mut self, popup: wins::TrayPopup) -> bool {
+        if self.popup.is_some_and(|current| current.native || !popup.native) {
+            return false;
+        }
+        self.popup = Some(popup);
+        self.focus = MenuFocus::App;
+        true
+    }
 }
 
 /// How often painting is tried again after it failed, with twice the time in between each time: a minute in all. After
@@ -258,6 +283,38 @@ pub struct Run {
     pub screens: u32,
 }
 
+#[derive(Clone, Debug)]
+pub enum PendingAnswer {
+    Note { id: String, front: isize },
+    Tray { id: String, icon: tray::Icon, front: isize, retried: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayStep {
+    Done,
+    Activate,
+    RetryDouble,
+    Launch,
+}
+
+/// Decides what to do after clicking a windowless app's tray icon.
+pub(crate) fn next_tray_step(front_changed: bool, has_windows: bool, has_tray: bool, retried: bool) -> TrayStep {
+    if has_windows && !front_changed {
+        return TrayStep::Activate;
+    }
+    if front_changed {
+        return TrayStep::Done;
+    }
+    if !has_tray {
+        return TrayStep::Launch;
+    }
+    if !retried {
+        TrayStep::RetryDouble
+    } else {
+        TrayStep::Done
+    }
+}
+
 pub struct App {
     pub gfx: Rc<Gfx>,
     pub st: State,
@@ -288,8 +345,8 @@ pub struct App {
     /// The files with limits of one's own.
     sources: Vec<(String, Option<os::files::Watch>)>,
     agents: [AgentsOf; Maker::ALL.len()],
-    /// The app whose message was clicked, and the window that was in front then.
-    pub unanswered: Option<(String, isize)>,
+    /// The app whose message or tray icon was clicked, and the window that was in front then.
+    pub unanswered: Option<PendingAnswer>,
     blinks: Blinks<(isize, u32)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
@@ -1162,11 +1219,28 @@ impl App {
             }
             Tick::TrayMenu => self.tray_foreground(true),
             Tick::Start => self.replace_start(),
-            Tick::Answer => {
-                if let Some((id, _)) = self.unanswered.take().filter(|u| u.1 == wins::foreground()) {
+            Tick::Answer => match self.unanswered.take() {
+                Some(PendingAnswer::Note { id, front }) if front == wins::foreground() => {
                     self.bring_any(&id);
                 }
-            }
+                Some(PendingAnswer::Tray { id, icon, front, retried }) => {
+                    let front_changed = wins::foreground() != front;
+                    let has_windows = !self.windows_behind(&id).is_empty();
+                    let current = self.tray_for(&id);
+                    match next_tray_step(front_changed, has_windows, current.is_some(), retried) {
+                        TrayStep::Done => {}
+                        TrayStep::Activate | TrayStep::Launch => self.bring_any(&id),
+                        TrayStep::RetryDouble => {
+                            let i = current.unwrap_or(icon);
+                            let (x, y) = self.pointer();
+                            tray::click(&i, tray::Click::Double, x, y, windows::Win32::Foundation::RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
+                            self.unanswered = Some(PendingAnswer::Tray { id, icon: i, front, retried: true });
+                            self.later(Tick::Answer, 1000);
+                        }
+                    }
+                }
+                _ => {}
+            },
             Tick::Blinks => {
                 if self.blinks.rest(Instant::now()) {
                     self.after(Tick::Blinks, REST.as_millis() as u64);
@@ -1182,6 +1256,7 @@ impl App {
 
     fn event(&mut self, e: Ev) {
         match e {
+            Ev::TrayPress(target) => self.tray_press(target),
             Ev::Active(h, on) => {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
@@ -1477,6 +1552,18 @@ impl App {
             Some((w.hwnd, icon))
         };
         win::aim(self.st.wins.iter().filter(|_| ours).filter_map(at).collect());
+        let panel = self.shown.panel.as_ref().filter(|_| self.tray_in_panel()).and_then(|p| {
+            let screen = self.screen(p.monitor)?;
+            let slot = crate::overlay::grows_from(&self.st, &p.what).map_or(Slot::Pop, Slot::Bar);
+            Some((screen, screen.surface(slot)?))
+        });
+        tray::panel_positions(panel.into_iter().flat_map(|(screen, surface)| {
+            surface.page.out.spots.iter().filter_map(move |spot| {
+                let Act::Tray(i) = spot.act else { return None };
+                let r = spot.r.offset(surface.rect.x, surface.rect.y);
+                Some((self.st.tray.get(i)?, screen.on_desktop(r.center_point(), r).2))
+            })
+        }));
     }
     /// Let the icon of an app feel something, wherever it can be seen.
     pub fn poke(&mut self, id: &str, p: Poke) {
@@ -1679,6 +1766,7 @@ impl App {
             }
             Msg::NotSaved(p) => self.not_saved(&p),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
+            Msg::Windows(wins::Change::TrayPopup(h)) => self.tray_popup_shown(h),
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
                 self.replace_start();
@@ -2113,6 +2201,7 @@ impl App {
     }
     pub fn start_over(&mut self) {
         self.end_peek();
+        self.clear_tray_menu();
         (self.shown, self.hover, self.edge, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None, None);
         self.st.keys = None;
         self.grab = crate::input::Grab::None;
@@ -3097,8 +3186,12 @@ impl App {
     }
     /// The icon an app has in the notification area, unless it has several.
     pub fn icon_behind(&self, id: &str) -> Option<tray::Icon> {
-        let mut all = self.st.tray.iter().filter(|i| i.available() && self.app_behind(i) == id);
+        let mut all = self.st.tray.iter().filter(|i| i.available() && self.app_behind(i).eq_ignore_ascii_case(id));
         all.next().filter(|_| all.next().is_none()).cloned()
+    }
+    /// The blinking tray icon if present, otherwise the app's single available tray icon.
+    pub fn tray_for(&self, id: &str) -> Option<tray::Icon> {
+        self.st.blinking.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)).map(|(_, i)| i.clone()).or_else(|| self.icon_behind(id))
     }
     /// The screen that tells about what has just come; none if all of them do.
     fn teller(&self) -> Option<isize> {
@@ -3145,7 +3238,8 @@ impl App {
     }
     /// A tray app can only take focus for its menu if the foreground app grants it. Until the menu is gone the bar stays
     /// below it.
-    pub fn begin_tray_menu(&mut self, input: isize, window: isize, pid: u32) {
+    pub fn begin_tray_menu(&mut self, input: isize, icon: &tray::Icon, context: Option<(i32, i32)>) {
+        let pid = tray::owner_pid(icon);
         if pid == 0 || self.run.hands_off {
             return;
         }
@@ -3153,7 +3247,12 @@ impl App {
         if panel && wins::foreground() != input {
             win::focus(input);
         }
-        self.tray_menu = Some(TrayMenu { window, pid, input, focus: MenuFocus::Waiting });
+        if self.tray_context_open() != context.is_some() {
+            win::tray_presses(context.map(|_| self.host));
+        }
+        wins::watch_tray_popups(context.map_or(0, |_| pid));
+        let nvidia = context.is_some() && icon.nvidia_settings();
+        self.tray_menu = Some(TrayMenu { window: icon.hwnd, last_owner: 0, pid, input, focus: MenuFocus::Waiting, context, popup: None, nvidia });
         self.make_way(0);
         // On the bar nothing waits to be closed, so a slow program may take its time.
         self.later(Tick::TrayMenu, if panel { 500 } else { 3000 });
@@ -3165,12 +3264,62 @@ impl App {
         }
     }
 
+    pub fn tray_context_open(&self) -> bool {
+        self.tray_menu.as_ref().is_some_and(|menu| menu.context.is_some())
+    }
+
+    fn tray_popup_shown(&mut self, h: isize) {
+        let Some(menu) = &mut self.tray_menu else { return };
+        let Some(at) = menu.context else { return };
+        let Some(popup) = wins::tray_popup_at(h, menu.pid, at) else { return };
+        menu.popup = menu.visible_popup();
+        if !menu.observe(popup) {
+            return;
+        }
+        if popup.native && std::mem::take(&mut menu.nvidia) {
+            wins::place_nvidia_menu(h, menu.pid, at);
+        }
+        self.make_way(h);
+        self.later(Tick::TrayMenu, 250);
+    }
+
+    /// An empty patch of the panel or a non-activating window can receive a click
+    /// without any foreground event. Never intercept clicks inside the app's menu.
+    pub fn tray_press(&mut self, target: isize) {
+        let Some(menu) = self.tray_menu.as_ref().filter(|m| m.context.is_some()) else { return };
+        let hit = if self.screens.iter().any(|s| s.input == target || s.show == target) {
+            Foreground::Panel
+        } else if wins::pid(util::hwnd(target)) == menu.pid {
+            Foreground::Owner
+        } else {
+            Foreground::Elsewhere
+        };
+        let task_window = hit == Foreground::Owner && !menu.popup.is_some_and(|p| p.window == target) && self.st.wins.iter().any(|w| w.hwnd == target);
+        let action = tray_menu::press(hit, task_window);
+        if action == tray_menu::Action::KeepWaiting {
+            return;
+        }
+        wins::cancel_tray_popup(menu.windows(), menu.pid);
+        if action == tray_menu::Action::Clear {
+            let input = menu.input;
+            self.clear_tray_menu();
+            if self.tray_in_panel() && wins::foreground() != input {
+                win::focus(input);
+            }
+        } else {
+            self.close(false);
+        }
+    }
+
     /// Is the menu of a tray icon open, or about to be? The bar does not leave from under it.
     fn in_tray_menu(&self) -> bool {
-        self.tray_menu.as_ref().is_some_and(|m| matches!(m.focus, MenuFocus::Waiting) || wins::menu_of(m.pid, |h| self.st.wins.iter().any(|w| w.hwnd == h)))
+        self.tray_menu.as_ref().is_some_and(|m| matches!(m.focus, MenuFocus::Waiting) || m.visible_popup().is_some() || wins::menu_of(m.pid, |h| self.st.wins.iter().any(|w| w.hwnd == h)))
     }
     fn clear_tray_menu(&mut self) {
-        self.tray_menu = None;
+        if self.tray_menu.take().is_some_and(|menu| menu.context.is_some()) {
+            wins::watch_tray_popups(0);
+            win::tray_presses(None);
+        }
         self.cancel(Tick::TrayMenu);
         self.make_way(0);
     }
@@ -3193,11 +3342,29 @@ impl App {
         } else {
             Foreground::Elsewhere
         };
-        match menu.focus.change(foreground, settled, wins::exists(menu.window)) {
+        let action = if menu.context.is_some() {
+            let visible = menu.visible_popup().is_some();
+            let native = wins::tray_popup(menu.windows(), menu.pid);
+            if let Some(owner) = native {
+                menu.last_owner = util::id(owner);
+            }
+            let owner = settled && foreground == Foreground::Owner;
+            let popup = visible || native.is_some() || owner && wins::menu_of(menu.pid, |h| self.st.wins.iter().any(|w| w.hwnd == h));
+            menu.focus.context_change(foreground, settled, popup, !popup && owner && wins::stays(front))
+        } else {
+            menu.focus.change(foreground, settled, wins::exists(menu.window))
+        };
+        match action {
             tray_menu::Action::KeepWaiting => {}
+            tray_menu::Action::WatchPopup => self.later(Tick::TrayMenu, 200),
             tray_menu::Action::TrackOwner => {
                 menu.focus = MenuFocus::App;
-                self.cancel(Tick::TrayMenu);
+                if menu.context.is_some() {
+                    menu.last_owner = front;
+                    self.later(Tick::TrayMenu, 250);
+                } else {
+                    self.cancel(Tick::TrayMenu);
+                }
                 self.make_way(front);
             }
             tray_menu::Action::WaitForExit => self.later(Tick::TrayMenu, 120),
@@ -3707,6 +3874,7 @@ impl App {
     }
     fn leave(&mut self) {
         self.end_peek();
+        self.clear_tray_menu();
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.
         win::destroy(self.host);
@@ -3772,6 +3940,19 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_menu_follows_the_native_thread_even_if_a_helper_appeared_first() {
+        let mut menu = TrayMenu { window: 11, last_owner: 0, pid: 42, input: 22, focus: MenuFocus::Waiting, context: Some((900, 600)), popup: None, nvidia: true };
+        assert!(menu.observe(wins::TrayPopup { window: 33, native: false }));
+        assert_eq!(menu.windows(), [33, 11, 0]);
+        assert!(menu.observe(wins::TrayPopup { window: 44, native: true }));
+        assert_eq!(menu.windows(), [44, 11, 0], "the owner need not have taken focus yet");
+        menu.last_owner = 55;
+        assert!(!menu.observe(wins::TrayPopup { window: 66, native: true }));
+        assert!(!menu.observe(wins::TrayPopup { window: 77, native: false }));
+        assert_eq!(menu.windows(), [44, 11, 55], "the submenu must not replace the root");
+    }
 
     #[test]
     fn a_bar_next_to_a_game_is_still_measured() {
@@ -3867,5 +4048,17 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn next_tray_step_covers_all_states() {
+        assert_eq!(next_tray_step(true, false, true, false), TrayStep::Done);
+        assert_eq!(next_tray_step(true, true, true, true), TrayStep::Done);
+        assert_eq!(next_tray_step(false, true, true, false), TrayStep::Activate);
+        assert_eq!(next_tray_step(false, true, false, true), TrayStep::Activate);
+        assert_eq!(next_tray_step(false, false, false, false), TrayStep::Launch);
+        assert_eq!(next_tray_step(false, false, false, true), TrayStep::Launch);
+        assert_eq!(next_tray_step(false, false, true, false), TrayStep::RetryDouble);
+        assert_eq!(next_tray_step(false, false, true, true), TrayStep::Done);
     }
 }

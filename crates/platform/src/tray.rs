@@ -42,6 +42,11 @@ impl Icon {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
     }
 
+    /// NVIDIA Settings. The GPU activity icon has a different window and ID.
+    pub fn nvidia_settings(&self) -> bool {
+        self.uid == 1051 && crate::wins::class(hwnd(self.hwnd)) == "NotificationIconWindowClass"
+    }
+
     fn matches(&self, guid: u128, hwnd: isize, uid: u32) -> bool {
         if guid != 0 {
             self.guid == guid
@@ -165,10 +170,18 @@ impl Located {
 /// The one under the pointer, and the one clicked last: its menu stays after the pointer has gone.
 static HOVERED: Mutex<Option<Located>> = Mutex::new(None);
 static CLICKED: Mutex<Option<Located>> = Mutex::new(None);
+static PANEL: Mutex<Vec<Located>> = Mutex::new(Vec::new());
+
+/// Some notification icons ask about their location before the click, or between
+/// the mouse leaving the icon on button down and the right button being released.
+pub fn panel_positions<'a>(icons: impl Iterator<Item = (&'a Icon, RECT)>) {
+    let positions = icons.map(|(i, r)| Located::new(i, r)).collect();
+    *PANEL.lock().unwrap() = positions;
+}
 
 /// A program asks where its icon is (`Shell_NotifyIconGetRect`), often to put a menu there. It asks
 /// twice, for the corner and for the size. Explorer would name a place on its hidden taskbar.
-/// Questions about icons that nobody touches still go to Explorer.
+/// Questions about icons outside Smooth still go to Explorer.
 fn whereabouts(b: &[u8], icon: &Located) -> Option<isize> {
     let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
     if u(0)? != 0x3475_3423 {
@@ -666,7 +679,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if c.dwData == 3 && !c.lpData.is_null() {
                     let bytes = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
                     let look = |i: &Mutex<Option<Located>>| i.lock().unwrap().as_ref().and_then(|i| whereabouts(bytes, i));
-                    if let Some(at) = look(&HOVERED).or_else(|| look(&CLICKED)) {
+                    let panel = || PANEL.lock().unwrap().iter().find_map(|i| whereabouts(bytes, i));
+                    if let Some(at) = look(&HOVERED).or_else(panel).or_else(|| look(&CLICKED)) {
                         return LRESULT(at);
                     }
                 }
@@ -883,14 +897,40 @@ pub enum Click {
 /// How the icon's owner is told what happened to it, which depends on the version it asked for.
 fn wording(i: &Icon, msg: u32, x: i32, y: i32) -> (WPARAM, LPARAM) {
     if i.version >= 4 {
-        (WPARAM(((y as u16 as usize) << 16) | x as u16 as usize), LPARAM(((i.uid << 16) | msg) as isize))
+        v4_wording(i.uid, msg, x, y)
     } else {
         (WPARAM(i.uid as usize), LPARAM(msg as isize))
     }
 }
+fn v4_wording(uid: u32, msg: u32, x: i32, y: i32) -> (WPARAM, LPARAM) {
+    (WPARAM(((y as u16 as usize) << 16) | x as u16 as usize), LPARAM(((uid << 16) | msg) as isize))
+}
 fn tell(i: &Icon, msg: u32, x: i32, y: i32) {
     let (w, l) = wording(i, msg, x, y);
     let _ = unsafe { SendNotifyMessageW(hwnd(i.hwnd), i.callback, w, l) };
+}
+/// A Qt 6 icon adopted from NIM_MODIFY may have sent NIM_SETVERSION only to Explorer.
+/// Its tray window handles WM_CONTEXTMENU with v4 coordinates, even in that case.
+fn qt6_tray(i: &Icon, class: &str) -> bool {
+    i.uid == 0 && i.callback == WM_APP + 101 && class.starts_with("Qt6") && class.ends_with("TrayIconMessageWindowClass")
+}
+
+fn right_click(i: &Icon, class: &str, x: i32, y: i32, mut post: impl FnMut(WPARAM, LPARAM)) {
+    if qt6_tray(i, class) {
+        let (w, l) = v4_wording(i.uid, WM_CONTEXTMENU, x, y);
+        post(w, l);
+        return;
+    }
+    let mut send = |msg| {
+        let (w, l) = wording(i, msg, x, y);
+        post(w, l);
+    };
+    send(WM_MOUSEMOVE);
+    send(WM_RBUTTONDOWN);
+    send(WM_RBUTTONUP);
+    if i.version >= 3 {
+        send(WM_CONTEXTMENU);
+    }
 }
 fn reachable(i: &Icon) -> bool {
     i.callback != 0 && crate::wins::exists(i.hwnd)
@@ -959,7 +999,9 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
         *CLICKED.lock().unwrap() = Some(Located::new(i, place));
         let _ = AllowSetForegroundWindow(owner_pid(i));
         let send = |msg| tell(i, msg, x, y);
-        send(WM_MOUSEMOVE);
+        if c != Click::Right {
+            send(WM_MOUSEMOVE);
+        }
         match c {
             Click::Left => {
                 send(WM_LBUTTONDOWN);
@@ -973,11 +1015,12 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
                 send(WM_LBUTTONUP);
             }
             Click::Right => {
-                send(WM_RBUTTONDOWN);
-                send(WM_RBUTTONUP);
-                if i.version >= 3 {
-                    send(WM_CONTEXTMENU);
-                }
+                // Wake the owner's normal event loop. Waiting for a synchronous callback
+                // would block our own input loop until TrackPopupMenu returned.
+                let owner = hwnd(i.hwnd);
+                right_click(i, &crate::wins::class(owner), x, y, |w, l| {
+                    let _ = PostMessageW(Some(owner), i.callback, w, l);
+                });
             }
             Click::Middle => {
                 send(WM_MBUTTONDOWN);
@@ -1045,6 +1088,59 @@ mod tests {
         let icon = |version| Icon { uid: 7, version, ..Default::default() };
         assert_eq!(wording(&icon(3), NIN_BALLOONUSERCLICK, 5, 6), (WPARAM(7), LPARAM(0x405)));
         assert_eq!(wording(&icon(4), NIN_BALLOONUSERCLICK, 5, -1), (WPARAM(0xFFFF_0005), LPARAM(0x7_0405)));
+    }
+    fn right_messages(icon: &Icon, class: &str) -> Vec<(usize, isize)> {
+        let mut messages = Vec::new();
+        right_click(icon, class, -48, 280, |w, l| messages.push((w.0, l.0)));
+        messages
+    }
+    #[test]
+    fn telegram_gets_one_context_request_even_when_adopted_without_setversion() {
+        let mut icons = Vec::new();
+        let mut r = parse(&wire(MODIFY, 0, NIF_ICON.0 | NIF_MESSAGE.0, "")).unwrap();
+        r.callback = WM_APP + 101;
+        assert!(adopt(&mut icons, &r, |_| None));
+        assert_eq!(icons[0].version, 0);
+        for version in [0, 4] {
+            icons[0].version = version;
+            assert_eq!(right_messages(&icons[0], "Qt6120TrayIconMessageWindowClass"), [(0x0118_ffd0, WM_CONTEXTMENU as isize)]);
+        }
+    }
+    #[test]
+    fn right_click_wakes_a_real_qt_style_message_window_without_waiting_for_it() {
+        unsafe extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        // A message-only window exercises the actual Win32 path without showing a
+        // popup, moving the mouse or contacting any application on the desktop.
+        unsafe {
+            let hi = GetModuleHandleW(None).unwrap();
+            let name = w!("Qt6120TrayIconMessageWindowClass");
+            let wc = WNDCLASSW { lpfnWndProc: Some(test_proc), hInstance: hi.into(), lpszClassName: name, ..Default::default() };
+            assert_ne!(RegisterClassW(&wc), 0);
+            let h = CreateWindowExW(Default::default(), name, None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi.into()), None).unwrap();
+            let icon = Icon { hwnd: id(h), callback: WM_APP + 101, ..Default::default() };
+            click(&icon, Click::Right, -48, 280, RECT::default());
+            let mut msg = MSG::default();
+            let next = |msg: &mut MSG| PeekMessageW(msg, Some(h), icon.callback, icon.callback, PM_REMOVE).as_bool();
+            assert!(next(&mut msg), "the request must be queued even if the app has not started pumping yet");
+            assert_eq!((msg.wParam.0, msg.lParam.0), (0x0118_ffd0, WM_CONTEXTMENU as isize));
+            assert!(!next(&mut msg), "one click opens one menu");
+            DestroyWindow(h).unwrap();
+            UnregisterClassW(name, Some(hi.into())).unwrap();
+        }
+    }
+    #[test]
+    fn other_icons_keep_their_right_button_protocol() {
+        let legacy = Icon { callback: WM_APP + 101, ..Default::default() };
+        let expected = [WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP].map(|m| (0, m as isize));
+        assert_eq!(right_messages(&legacy, "Qt515TrayIconMessageWindowClass"), expected);
+        assert_eq!(right_messages(&legacy, "other"), expected);
+        assert_eq!(right_messages(&Icon { callback: WM_USER + 1, ..legacy.clone() }, "Qt6120TrayIconMessageWindowClass"), expected);
+        let modern = Icon { uid: 23, version: 4, ..legacy.clone() };
+        let messages = [WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU];
+        assert_eq!(right_messages(&modern, "other"), messages.map(|m| (0x0118_ffd0, (23 << 16) | m as isize)));
+        assert_eq!(right_messages(&Icon { uid: 8, version: 3, ..legacy }, "other"), messages.map(|m| (8, m as isize)));
     }
     /// As Proton VPN does it: the window comes with the icon and is left out afterwards.
     #[test]
@@ -1143,6 +1239,22 @@ mod tests {
             assert!(restart.tick(11, true, &list, |h| if h == 43 { 8 } else { 7 }).is_empty());
         }
         assert!(restart.removed.is_empty());
+    }
+    #[test]
+    fn nvidia_tray_rectangle_is_available_even_between_hover_and_click() {
+        let h = 0x30030;
+        let i = Icon { hwnd: h, uid: 1051, ..Default::default() };
+        let r = RECT { left: 1251, top: 874, right: 1290, bottom: 917 };
+        panel_positions(std::iter::once((&i, r)));
+        let query = |kind, uid| {
+            let bytes = [0x3475_3423u32, kind, 32, 0, h as u32, uid, 0, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            PANEL.lock().unwrap().iter().find_map(|i| whereabouts(&bytes, i))
+        };
+        assert_eq!(query(2, 1051), Some((43 << 16) | 39));
+        assert_eq!(query(1, 1051), Some((874 << 16) | 1251));
+        assert_eq!(query(1, 1052), None);
+        panel_positions(std::iter::empty());
+        assert_eq!(query(1, 1051), None);
     }
     #[test]
     fn a_program_learns_where_its_icon_was_clicked() {

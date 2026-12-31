@@ -71,11 +71,6 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             } else if !open {
                 v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
             }
-            if st.in_tray {
-                let (k, on) = (id.clone(), st.cfg.bar.by_tray.contains(id));
-                let act = Act::Set(std::rc::Rc::new(move |c: &mut Config| if on { c.bar.by_tray.retain(|x| *x != k) } else { c.bar.by_tray.push(k.clone()) }));
-                v.push(i(if on { g::CHECK } else { NONE }, tr("Open by its tray icon"), act));
-            }
             if !game {
                 v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
             }

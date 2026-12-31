@@ -660,6 +660,7 @@ pub struct State {
     /// What the app whose menu is open offers in it.
     pub jumps: Vec<Group>,
     /// It runs without a window, but with an icon in the notification area.
+    #[allow(dead_code)]
     pub in_tray: bool,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
