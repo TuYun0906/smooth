@@ -788,6 +788,14 @@ impl App {
                 if let Some(i) = self.tray_for(id) {
                     return self.call_back(id, &i);
                 }
+                if self.exe_of(id).is_some_and(|exe| tray::ask_exe(&exe)) {
+                    self.expect();
+                    self.close(false);
+                    self.starts(id);
+                    self.unanswered = Some(PendingAnswer::Probe { id: id.into() });
+                    self.later(Tick::Answer, 350);
+                    return;
+                }
             }
             return self.launch(id.to_string(), false);
         }
@@ -847,7 +855,7 @@ impl App {
     }
     /// Bring back a program that runs without a window: a click on its icon in the notification area. If the icon
     /// needs a double-click, `Tick::Answer` tries that once before refusing to launch a duplicate while it stays alive.
-    fn call_back(&mut self, id: &str, i: &tray::Icon) {
+    pub(crate) fn call_back(&mut self, id: &str, i: &tray::Icon) {
         let front = wins::foreground();
         self.expect();
         self.close(false);
@@ -855,7 +863,7 @@ impl App {
         let (x, y) = self.pointer();
         tray::click(i, tray::Click::Left, x, y, windows::Win32::Foundation::RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
         self.unanswered = Some(PendingAnswer::Tray { id: id.into(), icon: i.clone(), front, retried: false });
-        self.later(Tick::Answer, 250);
+        self.later(Tick::Answer, 400);
     }
     /// The windows of whoever said something, on whatever screen they are.
     pub fn windows_behind(&self, id: &str) -> Vec<isize> {
@@ -876,7 +884,7 @@ impl App {
         self.poke(&self.st.icon_of(id, w), Poke::Hop(STEP));
         wins::activate(w);
     }
-    fn launch(&mut self, id: String, admin: bool) {
+    pub(crate) fn launch(&mut self, id: String, admin: bool) {
         self.expect();
         self.close(false);
         self.starts(&id);

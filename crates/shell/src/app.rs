@@ -287,6 +287,25 @@ pub struct Run {
 pub enum PendingAnswer {
     Note { id: String, front: isize },
     Tray { id: String, icon: tray::Icon, front: isize, retried: bool },
+    Probe { id: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    CallBack,
+    Activate,
+    Launch,
+}
+
+/// Decides what to do after asking a running windowless app to re-register its tray icon.
+pub(crate) fn probe_outcome(has_tray: bool, has_windows: bool) -> ProbeOutcome {
+    if has_tray {
+        ProbeOutcome::CallBack
+    } else if has_windows {
+        ProbeOutcome::Activate
+    } else {
+        ProbeOutcome::Launch
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1237,6 +1256,15 @@ impl App {
                             self.unanswered = Some(PendingAnswer::Tray { id, icon: i, front, retried: true });
                             self.later(Tick::Answer, 1000);
                         }
+                    }
+                }
+                Some(PendingAnswer::Probe { id }) => {
+                    let tray = self.tray_for(&id);
+                    let has_windows = !self.windows_behind(&id).is_empty();
+                    match probe_outcome(tray.is_some(), has_windows) {
+                        ProbeOutcome::CallBack => self.call_back(&id, &tray.unwrap()),
+                        ProbeOutcome::Activate => self.bring_any(&id),
+                        ProbeOutcome::Launch => self.launch(id, false),
                     }
                 }
                 _ => {}
@@ -3193,6 +3221,15 @@ impl App {
     pub fn tray_for(&self, id: &str) -> Option<tray::Icon> {
         self.st.blinking.iter().find(|(k, _)| k.eq_ignore_ascii_case(id)).map(|(_, i)| i.clone()).or_else(|| self.icon_behind(id))
     }
+    /// The executable path behind an app ID, when known.
+    pub fn exe_of(&self, id: &str) -> Option<String> {
+        if let Some(a) = self.st.app(id) {
+            if !a.target.is_empty() {
+                return Some(a.target.clone());
+            }
+        }
+        id.to_ascii_lowercase().ends_with(".exe").then(|| id.to_string())
+    }
     /// The screen that tells about what has just come; none if all of them do.
     fn teller(&self) -> Option<isize> {
         let on = match self.st.cfg.alerts.screen {
@@ -4060,5 +4097,13 @@ mod tests {
         assert_eq!(next_tray_step(false, false, false, true), TrayStep::Launch);
         assert_eq!(next_tray_step(false, false, true, false), TrayStep::RetryDouble);
         assert_eq!(next_tray_step(false, false, true, true), TrayStep::Done);
+    }
+
+    #[test]
+    fn probe_outcome_prefers_tray_then_windows_then_launch() {
+        assert_eq!(probe_outcome(true, false), ProbeOutcome::CallBack);
+        assert_eq!(probe_outcome(true, true), ProbeOutcome::CallBack);
+        assert_eq!(probe_outcome(false, true), ProbeOutcome::Activate);
+        assert_eq!(probe_outcome(false, false), ProbeOutcome::Launch);
     }
 }

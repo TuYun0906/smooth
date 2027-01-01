@@ -321,9 +321,9 @@ impl Restart {
 }
 
 /// While Explorer's window is in front, icons go there and never reach us. Afterwards the programs without an
-/// icon here are asked again. Those that have one are left alone: they would take it away and add it again.
+/// available icon here are asked again. Those that have one are left alone: they would take it away and add it again.
 fn without_icon(windows: impl IntoIterator<Item = isize>, icons: &[Icon], pid: impl Fn(isize) -> u32) -> Vec<isize> {
-    let known: Vec<u32> = icons.iter().map(|i| pid(i.hwnd)).chain([std::process::id()]).collect();
+    let known: Vec<u32> = icons.iter().filter(|i| i.available()).map(|i| pid(i.hwnd)).chain([std::process::id()]).collect();
     windows.into_iter().filter(|w| !known.contains(&pid(*w))).collect()
 }
 
@@ -643,7 +643,7 @@ pub(crate) fn badges_wanted() -> bool {
 const RAISE: usize = 1;
 const CALL: usize = 2;
 /// Not every program hears the first call, above all while Windows is still starting. Seconds between the ones after it.
-const CALLS: [u32; 3] = [3, 12, 40];
+const CALLS: [u32; 4] = [1, 4, 15, 40];
 /// Somebody looks at the icons, and one may be missing.
 const LOOK: usize = 3;
 
@@ -663,12 +663,32 @@ fn owners() -> Vec<isize> {
     let shell = explorer().map(crate::wins::pid);
     all.into_iter().filter(|h| Some(crate::wins::pid(*h)) != shell).map(id).collect()
 }
-/// Ask programs to add their icon again. Posted, so one that hangs cannot hold us up.
+/// Ask programs to add their icon again. Uses `SendNotifyMessageW` so delivery goes through the
+/// sent-message path (matching Explorer's `TaskbarCreated` broadcast) while staying non-blocking
+/// for other processes; our own PID is skipped so it can never run synchronously on our thread.
 fn call(owners: Vec<isize>) {
     let created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let me = std::process::id();
     for w in owners {
-        let _ = unsafe { PostMessageW(Some(hwnd(w)), created, WPARAM(0), LPARAM(0)) };
+        let target = hwnd(w);
+        if crate::wins::pid(target) == me {
+            continue;
+        }
+        let _ = unsafe { SendNotifyMessageW(target, created, WPARAM(0), LPARAM(0)) };
     }
+}
+/// Ask every window belonging to the given executable path to re-register its tray icon.
+/// Returns `true` if at least one window owned by a running process matching `exe` was found.
+pub fn ask_exe(exe: &str) -> bool {
+    let targets: Vec<isize> = owners()
+        .into_iter()
+        .filter(|w| crate::util::process_path(window_pid(*w)).is_some_and(|p| p.eq_ignore_ascii_case(exe)))
+        .collect();
+    if targets.is_empty() {
+        return false;
+    }
+    call(targets);
+    true
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1209,8 +1229,10 @@ mod tests {
             3 | 4 => 8,
             _ => std::process::id(),
         };
-        let icon = Icon { hwnd: 2, ..Default::default() };
+        let icon = Icon { hwnd: 2, image: Some(Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into()), ..Default::default() };
         assert_eq!(without_icon(1..=5, &[icon], owner), [3, 4]);
+        let missing_img = Icon { hwnd: 2, ..Default::default() };
+        assert_eq!(without_icon(1..=5, &[missing_img], owner), [1, 2, 3, 4], "unavailable icon must be retried");
         assert_eq!(without_icon(1..=5, &[], owner), [1, 2, 3, 4]);
     }
     #[test]
