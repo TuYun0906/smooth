@@ -297,6 +297,28 @@ pub(crate) enum ProbeOutcome {
     Launch,
 }
 
+/// Match a tray icon by app ID or executable path. Prefers a unique `available()` match;
+/// if none are available, falls back to a unique callable match (e.g. missing image).
+pub(crate) fn pick_tray_icon(
+    icons: &[tray::Icon],
+    id: &str,
+    target_exe: Option<&str>,
+    app_of: impl Fn(&tray::Icon) -> String,
+    exe_of_icon: impl Fn(&tray::Icon) -> Option<String>,
+    is_callable: impl Fn(&tray::Icon) -> bool,
+) -> Option<tray::Icon> {
+    let matches = |i: &tray::Icon| {
+        app_of(i).eq_ignore_ascii_case(id)
+            || target_exe.is_some_and(|exe| exe_of_icon(i).is_some_and(|p| p.eq_ignore_ascii_case(exe)))
+    };
+    let available: Vec<&tray::Icon> = icons.iter().filter(|i| i.available() && matches(i)).collect();
+    if !available.is_empty() {
+        return (available.len() == 1).then(|| available[0].clone());
+    }
+    let callable: Vec<&tray::Icon> = icons.iter().filter(|i| is_callable(i) && matches(i)).collect();
+    (callable.len() == 1).then(|| callable[0].clone())
+}
+
 /// Decides what to do after asking a running windowless app to re-register its tray icon.
 pub(crate) fn probe_outcome(has_tray: bool, has_windows: bool) -> ProbeOutcome {
     if has_tray {
@@ -3214,8 +3236,15 @@ impl App {
     }
     /// The icon an app has in the notification area, unless it has several.
     pub fn icon_behind(&self, id: &str) -> Option<tray::Icon> {
-        let mut all = self.st.tray.iter().filter(|i| i.available() && self.app_behind(i).eq_ignore_ascii_case(id));
-        all.next().filter(|_| all.next().is_none()).cloned()
+        let target_exe = self.exe_of(id);
+        pick_tray_icon(
+            &self.st.tray,
+            id,
+            target_exe.as_deref(),
+            |i| self.app_behind(i),
+            |i| util::process_path(tray::owner_pid(i)),
+            |i| i.callable(),
+        )
     }
     /// The blinking tray icon if present, otherwise the app's single available tray icon.
     pub fn tray_for(&self, id: &str) -> Option<tray::Icon> {
@@ -3443,6 +3472,15 @@ impl App {
                 gone.into_iter().for_each(|i| self.blank(i));
                 self.tray_pictures();
                 self.dirty |= topic::TRAY;
+                let probed = match self.unanswered.as_ref() {
+                    Some(PendingAnswer::Probe { id }) => self.tray_for(id).map(|icon| (id.clone(), icon)),
+                    _ => None,
+                };
+                if let Some((id, icon)) = probed {
+                    self.unanswered = None;
+                    self.cancel(Tick::Answer);
+                    self.call_back(&id, &icon);
+                }
             }
             tray::Event::Badges(all) => {
                 self.st.badges = all.into_iter().map(|(w, p)| (w, Bitmap::new(p.w, p.h, p.bgra.clone()))).collect();
@@ -4105,5 +4143,99 @@ mod tests {
         assert_eq!(probe_outcome(true, true), ProbeOutcome::CallBack);
         assert_eq!(probe_outcome(false, true), ProbeOutcome::Activate);
         assert_eq!(probe_outcome(false, false), ProbeOutcome::Launch);
+    }
+
+    #[test]
+    fn pick_tray_icon_matches_app_or_exe_and_prefers_available_over_callable() {
+        let px = Some(os::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
+        let make_icon = |hwnd, uid, image| {
+            let mut i = tray::Icon::default();
+            i.hwnd = hwnd;
+            i.uid = uid;
+            i.image = image;
+            i
+        };
+        let avail = make_icon(1, 1, px.clone());
+        let call_only = make_icon(2, 2, None);
+        let other = make_icon(3, 3, px.clone());
+
+        // Matches by app ID (case-insensitive)
+        let got = pick_tray_icon(
+            &[other.clone(), avail.clone()],
+            "QQ",
+            Some(r"E:\QQ\QQ.exe"),
+            |i| if i.hwnd == 1 { "qq".into() } else { "other".into() },
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(got, Some(avail.clone()));
+
+        // Matches by executable path fallback when app_of doesn't match
+        let got = pick_tray_icon(
+            &[avail.clone()],
+            "QQ",
+            Some(r"E:\QQ\QQ.exe"),
+            |_| r"E:\QQ\QQ.exe".into(),
+            |_| Some(r"e:\qq\qq.exe".into()),
+            |_| true,
+        );
+        assert_eq!(got, Some(avail.clone()));
+
+        // Available preferred over callable
+        let got = pick_tray_icon(
+            &[call_only.clone(), avail.clone()],
+            "QQ",
+            None,
+            |_| "QQ".into(),
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(got, Some(avail.clone()));
+
+        // Falls back to unique callable when no available icon matches
+        let got = pick_tray_icon(
+            &[call_only.clone()],
+            "QQ",
+            None,
+            |_| "QQ".into(),
+            |_| None,
+            |i| i.hwnd == 2,
+        );
+        assert_eq!(got, Some(call_only.clone()));
+
+        // Non-callable imageless icon is ignored
+        let got = pick_tray_icon(
+            &[call_only.clone()],
+            "QQ",
+            None,
+            |_| "QQ".into(),
+            |_| None,
+            |_| false,
+        );
+        assert_eq!(got, None);
+
+        // Multiple available matches -> ambiguous -> None (even if only one is callable)
+        let avail2 = make_icon(4, 4, px);
+        let got = pick_tray_icon(
+            &[avail.clone(), avail2],
+            "QQ",
+            None,
+            |_| "QQ".into(),
+            |_| None,
+            |i| i.hwnd == 1,
+        );
+        assert_eq!(got, None);
+
+        // Multiple callable matches when no available -> ambiguous -> None
+        let call2 = make_icon(5, 5, None);
+        let got = pick_tray_icon(
+            &[call_only, call2],
+            "QQ",
+            None,
+            |_| "QQ".into(),
+            |_| None,
+            |_| true,
+        );
+        assert_eq!(got, None);
     }
 }

@@ -793,7 +793,7 @@ impl App {
                     self.close(false);
                     self.starts(id);
                     self.unanswered = Some(PendingAnswer::Probe { id: id.into() });
-                    self.later(Tick::Answer, 350);
+                    self.later(Tick::Answer, 600);
                     return;
                 }
             }

@@ -37,6 +37,12 @@ impl Icon {
         !self.hidden && !self.of_windows() && self.image.is_some()
     }
 
+    /// Whether this icon has a live owner window and callback message we can click,
+    /// even if its image has not arrived yet (e.g. re-registering during a blink).
+    pub fn callable(&self) -> bool {
+        !self.hidden && !self.of_windows() && self.callback != 0 && crate::wins::exists(self.hwnd)
+    }
+
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
@@ -663,10 +669,32 @@ fn owners() -> Vec<isize> {
     let shell = explorer().map(crate::wins::pid);
     all.into_iter().filter(|h| Some(crate::wins::pid(*h)) != shell).map(id).collect()
 }
+/// Explorer synchronously raises its own `Shell_TrayWnd` to topmost while handling
+/// forwarded tray / taskbar messages on Windows 11. Put ours back in front before
+/// returning so an immediate follow-up (`NIM_DELETE` -> `NIM_ADD` in Electron's
+/// `ResetIcon()`, or another app's registration) still reaches us instead of Explorer.
+fn stay_in_front(h: HWND) -> bool {
+    unsafe {
+        let first = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+        if first.is_some_and(|f| f != h) {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            return FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(h);
+        }
+        false
+    }
+}
+
 /// Ask programs to add their icon again. Uses `SendNotifyMessageW` so delivery goes through the
 /// sent-message path (matching Explorer's `TaskbarCreated` broadcast) while staying non-blocking
 /// for other processes; our own PID is skipped so it can never run synchronously on our thread.
 fn call(owners: Vec<isize>) {
+    if owners.is_empty() {
+        return;
+    }
+    let w = WINDOW.load(Relaxed);
+    if w != 0 {
+        stay_in_front(hwnd(w));
+    }
     let created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let me = std::process::id();
     for w in owners {
@@ -705,6 +733,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     }
                 }
                 let through = if c.dwData == 0 { answer_appbar(w, c) } else { forward(m, w, l) };
+                stay_in_front(h);
                 if c.dwData != 1 || c.lpData.is_null() {
                     return through;
                 }
@@ -779,13 +808,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 });
                 HOST.with_borrow_mut(|host| host.iter_mut().for_each(|host| host.progress.retain(|w, _| crate::wins::exists(*w))));
                 // Explorer raises its own window now and then; whoever is in front gets the icons.
-                let mut first = FindWindowW(w!("Shell_TrayWnd"), None).ok();
-                let mut back = false;
-                if first.is_some_and(|f| f != h) {
-                    let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    first = FindWindowW(w!("Shell_TrayWnd"), None).ok();
-                    back = first == Some(h);
-                }
+                let back = stay_in_front(h);
+                let in_front = back || FindWindowW(w!("Shell_TrayWnd"), None).ok() == Some(h);
                 let mut ask = vec![];
                 let dead = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
@@ -794,7 +818,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     if bar != host.restart.bar {
                         host.asked = Asked::default();
                     }
-                    ask = host.restart.tick(bar, first == Some(h), &host.icons, window_pid);
+                    ask = host.restart.tick(bar, in_front, &host.icons, window_pid);
                     if back {
                         let more = host.asked.missing(owners(), &host.icons, window_pid);
                         ask.extend(more.into_iter().filter(|w| !ask.contains(w)).collect::<Vec<_>>());
@@ -818,7 +842,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 LRESULT(0)
             }
             // Everything else that programs ask of the taskbar goes to the real one.
-            _ if m >= WM_USER => forward(m, w, l),
+            _ if m >= WM_USER => {
+                let out = forward(m, w, l);
+                stay_in_front(h);
+                out
+            }
             _ => DefWindowProcW(h, m, w, l),
         }
     }
@@ -1234,6 +1262,20 @@ mod tests {
         let missing_img = Icon { hwnd: 2, ..Default::default() };
         assert_eq!(without_icon(1..=5, &[missing_img], owner), [1, 2, 3, 4], "unavailable icon must be retried");
         assert_eq!(without_icon(1..=5, &[], owner), [1, 2, 3, 4]);
+    }
+    #[test]
+    fn callable_checks_visibility_owner_callback_and_live_window() {
+        unsafe {
+            let hi = GetModuleHandleW(None).unwrap();
+            let h = CreateWindowExW(Default::default(), w!("Static"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi.into()), None).unwrap();
+            let live = Icon { hwnd: id(h), callback: WM_APP + 1, ..Default::default() };
+            assert!(live.callable(), "live owner with callback is callable even without image");
+            assert!(!Icon { hidden: true, ..live.clone() }.callable());
+            assert!(!Icon { guid: 0x7820_AE73, ..live.clone() }.callable());
+            assert!(!Icon { callback: 0, ..live.clone() }.callable());
+            DestroyWindow(h).unwrap();
+            assert!(!live.callable(), "destroyed window is not callable");
+        }
     }
     #[test]
     fn nobody_is_asked_for_an_icon_forever() {
